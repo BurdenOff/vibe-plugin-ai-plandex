@@ -5,8 +5,25 @@
  * CLI-only provider — spawns the CLI binary for prompt execution.
  */
 
-import { readFileSync, accessSync, constants as fsConstants } from "node:fs";
+import { readFileSync } from "node:fs";
 import { Elysia } from "elysia";
+import {
+  currentPlatform,
+  installBinary,
+  type BinaryDownload,
+  type ToolPlatform,
+} from "@vibecontrols/plugin-sdk/install";
+import {
+  cliFailureMessage,
+  cliVersion,
+  hostEnv,
+  prereqInstallResult,
+  resolveCli,
+  runCliPrompt,
+  type CliErrorHint,
+  type InstallOutcome,
+  type VendorCliEnv,
+} from "./vendor-cli.js";
 import type {
   HostServices,
   VibePlugin,
@@ -38,6 +55,8 @@ interface AISessionConfig {
   systemPrompt?: string;
   workingDirectory?: string;
   providerConfig?: Record<string, unknown>;
+  /** Autonomy level chosen in the app (plan, acceptEdits, fullAuto). */
+  permissionMode?: "plan" | "acceptEdits" | "fullAuto";
 }
 
 interface AISession {
@@ -149,25 +168,20 @@ function platformExeName(base: string): string {
   return process.platform === "win32" ? `${base}.exe` : base;
 }
 
-function resolveCliBin(): string {
-  const found =
-    typeof Bun !== "undefined" && typeof Bun.which === "function"
-      ? Bun.which(CLI_COMMAND, { PATH: process.env.PATH })
-      : null;
-  if (found) return found;
-  return platformExeName(CLI_COMMAND);
+/**
+ * Resolved on every use, not once at load: a CLI installed by
+ * `/prereqs/install` (often into `~/.bun/bin`, which may not be on the
+ * agent's PATH) is found without a restart (BOFF-33913).
+ */
+function cliBin(): string {
+  return resolveCli(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
 }
-const CLI_BIN = resolveCliBin();
 
 const DISPLAY = "Plandex";
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["cli"];
-// Plandex installs a binary via its official curl script. It targets
-// /usr/local/bin and uses sudo when not root (no user-writable override
-// upstream), so an unprivileged agent surfaces the install under pendingSudo
-// instead of failing. https://docs.plandex.ai/install
+// The Plandex CLI is a release binary (see PLANDEX_DOWNLOADS).
 const CLI_INSTALL_KIND = "binary" as const;
-const PLANDEX_INSTALL_CMD = "curl -sL https://plandex.ai/install.sh | bash";
 
 interface ManagedSession {
   id: string;
@@ -271,19 +285,24 @@ class ProviderImpl implements AIAgentProvider {
 
     try {
       const args = CLI_ARGS_FN(session.config, fullPrompt);
-      const proc = Bun.spawn([CLI_BIN, ...args], {
-        stdout: "pipe",
-        stderr: "pipe",
+      const result = await runCliPrompt([cliBin(), ...args], {
         cwd: session.config.workingDirectory || process.cwd(),
-        timeout: 300_000,
+        timeoutMs: PROMPT_TIMEOUT_MS,
       });
-      const stdout = await new Response(proc.stdout).text();
-      const stderr = await new Response(proc.stderr).text();
-      const exitCode = await proc.exited;
+      const { stdout, stderr, exitCode } = result;
       const durationMs = Date.now() - startTime;
 
-      if (exitCode !== 0 && !stdout)
-        throw new Error(`${DISPLAY} exited with code ${exitCode}: ${stderr}`);
+      // A non-zero exit is an error even when the CLI printed something:
+      // sign-in and setup failures used to come back as the model's answer.
+      if (exitCode !== 0 || result.timedOut)
+        throw new Error(
+          cliFailureMessage(
+            DISPLAY,
+            result,
+            CLI_ERROR_HINTS,
+            PROMPT_TIMEOUT_MS,
+          ),
+        );
       const content = stdout.trim() || stderr.trim();
       const inputTokens = Math.ceil(fullPrompt.length / 4);
       const outputTokens = Math.ceil(content.length / 4);
@@ -369,21 +388,8 @@ class ProviderImpl implements AIAgentProvider {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    try {
-      const proc = Bun.spawnSync([CLI_BIN, "--version"], {
-        timeout: 5000,
-        stdout: "pipe",
-        stderr: "ignore",
-      });
-      if (proc.exitCode === 0)
-        return {
-          ok: true,
-          message: `${DISPLAY} ${proc.stdout.toString().trim()}`,
-        };
-      return { ok: false, message: `${DISPLAY} not available` };
-    } catch {
-      return { ok: false, message: `${DISPLAY} not installed` };
-    }
+    const r = providerReadiness();
+    return { ok: r.ready, message: r.message };
   }
 
   getCapabilities() {
@@ -407,6 +413,9 @@ class ProviderImpl implements AIAgentProvider {
   getPrereqApiPrefix(): string {
     return API_PREFIX;
   }
+  async getReadiness() {
+    return providerReadiness();
+  }
   getMode(): ProviderMode {
     return "cli";
   }
@@ -421,158 +430,186 @@ class ProviderImpl implements AIAgentProvider {
 
 // ── CLI Args Builder ─────────────────────────────────────────────────────
 
-function CLI_ARGS_FN(_config: AISessionConfig, prompt: string): string[] {
-  return ["tell", prompt];
+/**
+ * `plandex tell` without its interactive menu. Plan mode stops after one
+ * reply and neither builds files nor runs commands; the default mode applies
+ * file changes without committing and runs no commands; full auto also runs
+ * commands.
+ */
+export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
+  const mode = config.permissionMode ?? "acceptEdits";
+  const flags =
+    mode === "plan"
+      ? ["--stop", "--no-build", "--no-exec"]
+      : mode === "fullAuto"
+        ? ["--apply", "--skip-commit", "--auto-exec"]
+        : ["--apply", "--skip-commit", "--no-exec"];
+  return ["tell", "--skip-menu", ...flags, prompt];
 }
+
+/** Longest a one-shot prompt may run before it is stopped. */
+const PROMPT_TIMEOUT_MS = 300_000;
+
+/** Known failure causes and what the user should do (BOFF-33913). */
+const CLI_ERROR_HINTS: CliErrorHint[] = [
+  {
+    match: /resolving auth|sign in|not signed in|create an account/i,
+    nextStep:
+      "Plandex needs an account on a Plandex server: run `plandex sign-in` in a terminal on this machine. Plandex Cloud has closed, so point it at a self-hosted Plandex server (https://github.com/plandex-ai/plandex).",
+  },
+  {
+    match: /no (current )?plan|plandex new/i,
+    nextStep:
+      "Create a plan in the project first: run `plandex new` in the session's working directory.",
+  },
+  {
+    match: /could not be started|not found in \$PATH|ENOENT/i,
+    nextStep: `Install it with \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites).`,
+  },
+];
+
+/** How to install the CLI by hand. */
+const INSTALL_HINT =
+  "download the CLI from https://github.com/plandex-ai/plandex/releases (tag cli/v2.2.1) and put plandex on PATH; there is no Windows build, use WSL";
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
 function getCliVersion(): string | null {
-  try {
-    const proc = Bun.spawnSync([CLI_BIN, "--version"], {
-      timeout: 5000,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    if (proc.exitCode === 0) return proc.stdout.toString().trim();
-  } catch {
-    // Binary not found.
-  }
-  return null;
+  // Plandex prints its version with `plandex version`.
+  return cliVersion(CLI_COMMAND, hostEnv(), ["version"]);
 }
 
 /**
- * The Plandex install script writes the binary to /usr/local/bin and only uses
- * sudo when not root. We can run it ourselves (no sudo needed) when the process
- * is root OR /usr/local/bin is directly writable; otherwise the install must be
- * elevated, which we surface via pendingSudo rather than failing.
+ * Install/readiness state for the provider picker and `vibe ai list`
+ * (BOFF-33913). Only checks the CLI; sign-in problems surface as errors with
+ * the next step when a prompt is sent.
  */
-function canInstallPlandexWithoutSudo(): boolean {
-  const isRoot =
-    typeof process.getuid === "function" ? process.getuid() === 0 : false;
-  if (isRoot) return true;
-  try {
-    accessSync("/usr/local/bin", fsConstants.W_OK);
-    return true;
-  } catch {
-    return false;
+export function providerReadiness(host: VendorCliEnv = hostEnv()): {
+  installed: boolean;
+  ready: boolean;
+  version?: string;
+  message: string;
+  nextStep?: string;
+} {
+  const bin = resolveCli(CLI_COMMAND, host);
+  if (!bin) {
+    return {
+      installed: false,
+      ready: false,
+      message: `${DISPLAY} CLI (${CLI_COMMAND}) not found on PATH or in ~/.bun/bin.`,
+      nextStep: `Run \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites). By hand: ${INSTALL_HINT}`,
+    };
   }
+  const version = cliVersion(CLI_COMMAND, host, ["version"]);
+  if (!version) {
+    return {
+      installed: true,
+      ready: false,
+      message: `${DISPLAY} is installed at ${bin} but \`${CLI_COMMAND} --version\` failed.`,
+      nextStep: "Reinstall it with `vibe ai install plandex`.",
+    };
+  }
+  return {
+    installed: true,
+    ready: true,
+    version,
+    message: `${DISPLAY} ${version}`,
+  };
 }
 
+const PLANDEX_VERSION = "2.2.1";
+const RELEASE = `https://github.com/plandex-ai/plandex/releases/download/cli%2Fv${PLANDEX_VERSION}`;
+
 /**
- * Install Plandex via its official curl|bash script. The agent image ships curl
- * + bash but not npm, so a curl-script install is the runtime-resilient path.
+ * Release archives of the Plandex CLI. The official install script reads
+ * its version from plandex.ai, which no longer resolves, so the plugin
+ * downloads the GitHub release itself into ~/.boff/vibecontrols/tools
+ * (no sudo). Plandex ships no Windows build (BOFF-33913).
  */
-function installPlandexViaScript(): { ok: boolean; message: string } {
-  try {
-    const proc = Bun.spawnSync(["bash", "-c", PLANDEX_INSTALL_CMD], {
-      timeout: 180_000,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    if (proc.exitCode === 0) return { ok: true, message: "plandex installed" };
+export const PLANDEX_DOWNLOADS: Partial<Record<ToolPlatform, BinaryDownload>> =
+  {
+    "linux-x64": {
+      url: `${RELEASE}/plandex_${PLANDEX_VERSION}_linux_amd64.tar.gz`,
+      binaryWithinArchive: "plandex",
+    },
+    "linux-arm64": {
+      url: `${RELEASE}/plandex_${PLANDEX_VERSION}_linux_arm64.tar.gz`,
+      binaryWithinArchive: "plandex",
+    },
+    "darwin-x64": {
+      url: `${RELEASE}/plandex_${PLANDEX_VERSION}_darwin_amd64.tar.gz`,
+      binaryWithinArchive: "plandex",
+    },
+    "darwin-arm64": {
+      url: `${RELEASE}/plandex_${PLANDEX_VERSION}_darwin_arm64.tar.gz`,
+      binaryWithinArchive: "plandex",
+    },
+  };
+
+export async function installCli(
+  install: typeof installBinary = installBinary,
+  platform: ToolPlatform = currentPlatform(),
+): Promise<InstallOutcome> {
+  if (!PLANDEX_DOWNLOADS[platform]) {
     return {
       ok: false,
-      message:
-        proc.stderr.toString().trim() ||
-        proc.stdout.toString().trim() ||
-        `plandex install script exited ${proc.exitCode}`,
+      message: platform.startsWith("win32")
+        ? "Plandex has no Windows build. Run the agent inside WSL to use Plandex, or pick another provider."
+        : `There is no Plandex CLI build for ${platform}.`,
+      manual: INSTALL_HINT,
     };
+  }
+  try {
+    const path = await install({
+      name: CLI_COMMAND,
+      downloads: PLANDEX_DOWNLOADS,
+      platform,
+      versionArgs: ["version"],
+    });
+    return { ok: true, message: `installed ${path}`, manual: INSTALL_HINT };
   } catch (err) {
     return {
       ok: false,
-      message: err instanceof Error ? err.message : String(err),
+      message: `Downloading the Plandex CLI failed: ${err instanceof Error ? err.message : String(err)}.`,
+      manual: INSTALL_HINT,
     };
   }
 }
 
-function createPrereqsRoutes() {
+export function createPrereqsRoutes(
+  install: () => InstallOutcome | Promise<InstallOutcome> = installCli,
+  version: () => string | null = getCliVersion,
+) {
   return new Elysia({ prefix: "/prereqs" })
     .get("/status", () => {
-      const version = getCliVersion();
+      const found = version();
       return {
-        satisfied: Boolean(version),
-        missing: version
+        satisfied: Boolean(found),
+        missing: found
           ? []
           : [
               {
                 name: CLI_COMMAND,
                 kind: CLI_INSTALL_KIND,
-                requiresSudo: !canInstallPlandexWithoutSudo(),
-                description: `${DISPLAY} CLI for CLI mode`,
+                requiresSudo: false,
+                description: `${DISPLAY} CLI. By hand: ${INSTALL_HINT}`,
               },
             ],
       };
     })
-    .post("/install", () => {
-      if (getCliVersion())
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
-
-      const curl = Bun.which("curl", { PATH: process.env.PATH });
-      const bash = Bun.which("bash", { PATH: process.env.PATH });
-      if (!curl || !bash) {
-        const missing = [!curl ? "curl" : null, !bash ? "bash" : null]
-          .filter(Boolean)
-          .join(" and ");
-        return {
+    .post("/install", async () => {
+      if (version())
+        return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
+      const outcome = await install();
+      if (outcome.ok && !version()) {
+        return prereqInstallResult(CLI_COMMAND, {
           ok: false,
-          installed: [],
-          pendingSudo: [],
-          errors: [
-            {
-              name: CLI_COMMAND,
-              message:
-                `Cannot auto-install ${DISPLAY}: ${missing} not found on PATH. ` +
-                `Install ${missing}, or install manually: ${PLANDEX_INSTALL_CMD}`,
-            },
-          ],
-        };
+          message: `${outcome.message} finished, but the ${CLI_COMMAND} command is still not found.`,
+          manual:
+            "add the folder it was installed to (for Bun: ~/.bun/bin) to PATH, then restart the agent with `vibe restart`",
+        });
       }
-
-      // /usr/local/bin needs root and we are not root → the script's own sudo
-      // would prompt non-interactively and fail. Surface it as pending sudo so
-      // an operator can run the elevated command, instead of erroring.
-      if (!canInstallPlandexWithoutSudo()) {
-        return {
-          ok: false,
-          installed: [],
-          pendingSudo: [
-            {
-              name: CLI_COMMAND,
-              command: PLANDEX_INSTALL_CMD,
-              reason: `${DISPLAY} installs to /usr/local/bin which requires elevated permissions on this host.`,
-            },
-          ],
-          errors: [],
-        };
-      }
-
-      const result = installPlandexViaScript();
-      if (result.ok && getCliVersion())
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
-      return {
-        ok: false,
-        installed: [],
-        pendingSudo: [],
-        errors: [
-          {
-            name: CLI_COMMAND,
-            message: result.ok
-              ? `${DISPLAY} install script reported success but the binary was not found on PATH.`
-              : result.message,
-          },
-        ],
-      };
+      return prereqInstallResult(CLI_COMMAND, outcome);
     });
 }
 
