@@ -506,7 +506,7 @@ export function providerReadiness(host: VendorCliEnv = hostEnv()): {
     return {
       installed: true,
       ready: false,
-      message: `${DISPLAY} is installed at ${bin} but \`${CLI_COMMAND} --version\` failed.`,
+      message: `${DISPLAY} is installed at ${bin} but \`${CLI_COMMAND} version\` failed.`,
       nextStep: "Reinstall it with `vibe ai install plandex`.",
     };
   }
