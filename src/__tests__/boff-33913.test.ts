@@ -4,13 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CLI_ARGS_FN,
+  cliErrorHints,
   createPlugin,
   createPrereqsRoutes,
   plandexAuthPath,
   plandexAuthState,
   providerReadiness,
 } from "../index.js";
-import type { VendorCliEnv } from "../vendor-cli.js";
+import { cliFailureMessage, type VendorCliEnv } from "../vendor-cli.js";
 
 const BIN = "/usr/bin/plandex";
 
@@ -141,6 +142,29 @@ describe("plandex readiness", () => {
     const broken = await providerReadiness(host(null));
     expect(broken).toMatchObject({ installed: true, ready: false });
     expect(broken.nextStep).toBeTruthy();
+  });
+
+  it("points Windows users to WSL instead of an install that cannot work", async () => {
+    const win = await providerReadiness({
+      ...host(null, false),
+      platform: "win32",
+    });
+    expect(win).toMatchObject({ installed: false, ready: false });
+    expect(win.message).toBe("Plandex is not available on Windows.");
+    expect(win.nextStep).toContain("WSL");
+    const notFound = {
+      exitCode: null,
+      stdout: "",
+      stderr:
+        'plandex.exe could not be started (Executable not found in $PATH: "plandex.exe")',
+      timedOut: false,
+    };
+    expect(
+      cliFailureMessage("Plandex", notFound, cliErrorHints("win32")),
+    ).toContain("Next step: Plandex has no Windows build");
+    expect(
+      cliFailureMessage("Plandex", notFound, cliErrorHints("linux")),
+    ).toContain("Next step: Install it with `vibe ai install plandex`");
   });
 
   it("is not ready until signed in to a server other than Plandex Cloud", async () => {
