@@ -71,6 +71,7 @@ describe("plandex CLI arguments (BOFF-33913)", () => {
       "--apply",
       "--skip-commit",
       "--no-exec",
+      "--",
       "hi",
     ]);
     expect(CLI_ARGS_FN({ ...base, permissionMode: "plan" }, "hi")).toEqual([
@@ -79,6 +80,7 @@ describe("plandex CLI arguments (BOFF-33913)", () => {
       "--stop",
       "--no-build",
       "--no-exec",
+      "--",
       "hi",
     ]);
     expect(

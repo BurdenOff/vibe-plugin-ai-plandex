@@ -444,7 +444,8 @@ export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
       : mode === "fullAuto"
         ? ["--apply", "--skip-commit", "--auto-exec"]
         : ["--apply", "--skip-commit", "--no-exec"];
-  return ["tell", "--skip-menu", ...flags, prompt];
+  // "--" ends the options, so a prompt that starts with "-" stays a prompt.
+  return ["tell", "--skip-menu", ...flags, "--", prompt];
 }
 
 /** Longest a one-shot prompt may run before it is stopped. */
