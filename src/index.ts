@@ -300,7 +300,7 @@ class ProviderImpl implements AIAgentProvider {
           cliFailureMessage(
             DISPLAY,
             result,
-            CLI_ERROR_HINTS,
+            cliErrorHints(process.platform),
             PROMPT_TIMEOUT_MS,
           ),
         );
@@ -452,7 +452,15 @@ export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
 /** Longest a one-shot prompt may run before it is stopped. */
 const PROMPT_TIMEOUT_MS = 300_000;
 
-/** Known failure causes and what the user should do (BOFF-33913). */
+/** What to do on Windows, where Plandex ships no build. */
+const WINDOWS_STEP =
+  "Plandex has no Windows build: run the VibeControls agent inside WSL to use Plandex, or pick another provider.";
+
+const NOT_FOUND_HINT: CliErrorHint = {
+  match: /could not be started|not found in \$PATH|ENOENT/i,
+  nextStep: `Install it with \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites).`,
+};
+
 const CLI_ERROR_HINTS: CliErrorHint[] = [
   {
     match: /resolving auth|sign in|not signed in|create an account/i,
@@ -464,11 +472,17 @@ const CLI_ERROR_HINTS: CliErrorHint[] = [
     nextStep:
       "Create a plan in the project first: run `plandex new` in the session's working directory.",
   },
-  {
-    match: /could not be started|not found in \$PATH|ENOENT/i,
-    nextStep: `Install it with \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites).`,
-  },
+  NOT_FOUND_HINT,
 ];
+
+/** Known failure causes and what the user should do (BOFF-33913). */
+export function cliErrorHints(platform: NodeJS.Platform): CliErrorHint[] {
+  return platform === "win32"
+    ? CLI_ERROR_HINTS.map((h) =>
+        h === NOT_FOUND_HINT ? { ...h, nextStep: WINDOWS_STEP } : h,
+      )
+    : CLI_ERROR_HINTS;
+}
 
 /** How to install the CLI by hand. */
 const INSTALL_HINT =
@@ -532,6 +546,14 @@ export async function providerReadiness(
   nextStep?: string;
 }> {
   const bin = resolveCli(CLI_COMMAND, host);
+  if (!bin && host.platform === "win32") {
+    return {
+      installed: false,
+      ready: false,
+      message: `${DISPLAY} is not available on Windows.`,
+      nextStep: WINDOWS_STEP,
+    };
+  }
   if (!bin) {
     return {
       installed: false,
