@@ -6,6 +6,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Elysia } from "elysia";
 import {
   currentPlatform,
@@ -388,7 +389,7 @@ class ProviderImpl implements AIAgentProvider {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    const r = providerReadiness();
+    const r = await providerReadiness();
     return { ok: r.ready, message: r.message };
   }
 
@@ -480,18 +481,56 @@ function getCliVersion(): string | null {
   return cliVersion(CLI_COMMAND, hostEnv(), ["version"]);
 }
 
+/** Where the Plandex CLI keeps its sign-in (`plandex sign-in`). */
+export function plandexAuthPath(host: VendorCliEnv): string {
+  const dir =
+    host.env.PLANDEX_ENV === "development"
+      ? ".plandex-home-dev-v2"
+      : ".plandex-home-v2";
+  return join(host.home, dir, "auth.json");
+}
+
+/**
+ * Sign-in state of the Plandex CLI, read from its auth file. "cloud" means
+ * the account is on Plandex Cloud, which has closed, so prompts fail.
+ */
+export function plandexAuthState(
+  host: VendorCliEnv,
+): "signed-in" | "signed-out" | "cloud" {
+  const text = host.readText?.(plandexAuthPath(host)) ?? null;
+  if (!text) return "signed-out";
+  let auth: unknown;
+  try {
+    auth = JSON.parse(text);
+  } catch {
+    return "signed-out";
+  }
+  if (typeof auth !== "object" || auth === null) return "signed-out";
+  const record = auth as Record<string, unknown>;
+  if (typeof record.token !== "string" || !record.token) return "signed-out";
+  const hostUrl = typeof record.host === "string" ? record.host : "";
+  if (record.isCloud === true || /(^|\/\/)api-v2\.plandex\.ai/.test(hostUrl))
+    return "cloud";
+  return "signed-in";
+}
+
+const SIGN_IN_STEP =
+  "Run `plandex sign-in` in a terminal on this machine and choose a self-hosted Plandex server (https://github.com/plandex-ai/plandex); Plandex Cloud has closed. Then press Check again.";
+
 /**
  * Install/readiness state for the provider picker and `vibe ai list`
- * (BOFF-33913). Only checks the CLI; sign-in problems surface as errors with
- * the next step when a prompt is sent.
+ * (BOFF-33913): the CLI must run and be signed in to a Plandex server other
+ * than the closed Plandex Cloud.
  */
-export function providerReadiness(host: VendorCliEnv = hostEnv()): {
+export async function providerReadiness(
+  host: VendorCliEnv = hostEnv(),
+): Promise<{
   installed: boolean;
   ready: boolean;
   version?: string;
   message: string;
   nextStep?: string;
-} {
+}> {
   const bin = resolveCli(CLI_COMMAND, host);
   if (!bin) {
     return {
@@ -501,13 +540,26 @@ export function providerReadiness(host: VendorCliEnv = hostEnv()): {
       nextStep: `Run \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites). By hand: ${INSTALL_HINT}`,
     };
   }
-  const version = cliVersion(CLI_COMMAND, host, ["version"]);
+  const version = await cliVersion(CLI_COMMAND, host, ["version"]);
   if (!version) {
     return {
       installed: true,
       ready: false,
       message: `${DISPLAY} is installed at ${bin} but \`${CLI_COMMAND} version\` failed.`,
       nextStep: "Reinstall it with `vibe ai install plandex`.",
+    };
+  }
+  const auth = plandexAuthState(host);
+  if (auth !== "signed-in") {
+    return {
+      installed: true,
+      ready: false,
+      version,
+      message:
+        auth === "cloud"
+          ? `${DISPLAY} ${version} is signed in to Plandex Cloud, which has closed.`
+          : `${DISPLAY} ${version} is installed but not signed in to a Plandex server.`,
+      nextStep: SIGN_IN_STEP,
     };
   }
   return {
@@ -579,11 +631,11 @@ export async function installCli(
 
 export function createPrereqsRoutes(
   install: () => InstallOutcome | Promise<InstallOutcome> = installCli,
-  version: () => string | null = getCliVersion,
+  version: () => string | null | Promise<string | null> = getCliVersion,
 ) {
   return new Elysia({ prefix: "/prereqs" })
-    .get("/status", () => {
-      const found = version();
+    .get("/status", async () => {
+      const found = await version();
       return {
         satisfied: Boolean(found),
         missing: found
@@ -599,10 +651,10 @@ export function createPrereqsRoutes(
       };
     })
     .post("/install", async () => {
-      if (version())
+      if (await version())
         return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
       const outcome = await install();
-      if (outcome.ok && !version()) {
+      if (outcome.ok && !(await version())) {
         return prereqInstallResult(CLI_COMMAND, {
           ok: false,
           message: `${outcome.message} finished, but the ${CLI_COMMAND} command is still not found.`,

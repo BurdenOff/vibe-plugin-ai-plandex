@@ -6,19 +6,35 @@ import {
   CLI_ARGS_FN,
   createPlugin,
   createPrereqsRoutes,
+  plandexAuthPath,
+  plandexAuthState,
   providerReadiness,
 } from "../index.js";
 import type { VendorCliEnv } from "../vendor-cli.js";
 
 const BIN = "/usr/bin/plandex";
 
-function host(version: string | null, present = true): VendorCliEnv {
+const SIGNED_IN = JSON.stringify({
+  email: "dev@example.com",
+  token: "t",
+  host: "https://plandex.internal.example",
+  isCloud: false,
+});
+
+function host(
+  version: string | null,
+  present = true,
+  auth: string | null = SIGNED_IN,
+  env: Record<string, string> = {},
+): VendorCliEnv {
   return {
     platform: "linux",
-    env: { PATH: "/usr/bin" },
+    env: { PATH: "/usr/bin", ...env },
     home: "/home/u",
     execPath: "/usr/bin/bun",
     exists: (p) => present && p === BIN,
+    readText: (p) =>
+      p === join("/home/u", ".plandex-home-v2", "auth.json") ? auth : null,
     run: () =>
       version === null
         ? { exitCode: 1, stdout: "", stderr: "boom" }
@@ -111,20 +127,53 @@ describe("plandex CLI arguments (BOFF-33913)", () => {
 });
 
 describe("plandex readiness", () => {
-  it("is ready when the CLI runs", () => {
-    expect(providerReadiness(host("2.2.1"))).toMatchObject({
+  it("is ready when the CLI runs", async () => {
+    expect(await providerReadiness(host("2.2.1"))).toMatchObject({
       installed: true,
       ready: true,
     });
   });
 
-  it("names the install step when the CLI is missing or broken", () => {
-    const missing = providerReadiness(host(null, false));
+  it("names the install step when the CLI is missing or broken", async () => {
+    const missing = await providerReadiness(host(null, false));
     expect(missing.installed).toBe(false);
     expect(missing.nextStep).toContain("vibe ai install plandex");
-    const broken = providerReadiness(host(null));
+    const broken = await providerReadiness(host(null));
     expect(broken).toMatchObject({ installed: true, ready: false });
     expect(broken.nextStep).toBeTruthy();
+  });
+
+  it("is not ready until signed in to a server other than Plandex Cloud", async () => {
+    const out = await providerReadiness(host("2.2.1", true, null));
+    expect(out).toMatchObject({ installed: true, ready: false });
+    expect(out.message).toContain("not signed in");
+    expect(out.nextStep).toContain("plandex sign-in");
+    const cloud = await providerReadiness(
+      host(
+        "2.2.1",
+        true,
+        JSON.stringify({ token: "t", host: "https://api-v2.plandex.ai" }),
+      ),
+    );
+    expect(cloud.ready).toBe(false);
+    expect(cloud.message).toContain("Plandex Cloud");
+  });
+
+  it("reads the auth file defensively", () => {
+    expect(plandexAuthState(host("1", true, "not json"))).toBe("signed-out");
+    expect(plandexAuthState(host("1", true, "null"))).toBe("signed-out");
+    expect(plandexAuthState(host("1", true, '{"token":""}'))).toBe(
+      "signed-out",
+    );
+    expect(
+      plandexAuthState(host("1", true, '{"token":"x","isCloud":true}')),
+    ).toBe("cloud");
+    expect(plandexAuthState(host("1", true, '{"token":"x"}'))).toBe(
+      "signed-in",
+    );
+    expect(
+      plandexAuthPath(host("1", true, null, { PLANDEX_ENV: "development" })),
+    ).toBe(join("/home/u", ".plandex-home-dev-v2", "auth.json"));
   });
 });
 
