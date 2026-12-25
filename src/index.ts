@@ -476,7 +476,7 @@ const INSTALL_HINT =
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
-function getCliVersion(): string | null {
+function getCliVersion(): Promise<string | null> {
   // Plandex prints its version with `plandex version`.
   return cliVersion(CLI_COMMAND, hostEnv(), ["version"]);
 }
