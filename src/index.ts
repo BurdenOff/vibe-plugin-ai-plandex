@@ -21,6 +21,7 @@ import {
   prereqInstallResult,
   resolveCli,
   runCliPrompt,
+  withPrivatePromptFile,
   type CliErrorHint,
   type InstallOutcome,
   type VendorCliEnv,
@@ -285,11 +286,12 @@ class ProviderImpl implements AIAgentProvider {
     this.logIngester?.append({ sessionId, type: "input", content: prompt });
 
     try {
-      const args = CLI_ARGS_FN(session.config, fullPrompt);
-      const result = await runCliPrompt([cliBin(), ...args], {
-        cwd: session.config.workingDirectory || process.cwd(),
-        timeoutMs: PROMPT_TIMEOUT_MS,
-      });
+      const result = await withPrivatePromptFile(fullPrompt, (promptFile) =>
+        runCliPrompt([cliBin(), ...CLI_ARGS_FN(session.config, promptFile)], {
+          cwd: session.config.workingDirectory || process.cwd(),
+          timeoutMs: PROMPT_TIMEOUT_MS,
+        }),
+      );
       const { stdout, stderr, exitCode } = result;
       const durationMs = Date.now() - startTime;
 
@@ -436,8 +438,16 @@ class ProviderImpl implements AIAgentProvider {
  * reply and neither builds files nor runs commands; the default mode applies
  * file changes without committing and runs no commands; full auto also runs
  * commands.
+ *
+ * The prompt is read from `promptFile` (see withPrivatePromptFile), never
+ * given on the command line, where every local user could read it in the
+ * process list (BOFF-36880). Plandex takes piped stdin as extra context,
+ * not as the prompt, so a private file is the only safe way.
  */
-export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
+export function CLI_ARGS_FN(
+  config: AISessionConfig,
+  promptFile: string,
+): string[] {
   const mode = config.permissionMode ?? "acceptEdits";
   const flags =
     mode === "plan"
@@ -445,8 +455,7 @@ export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
       : mode === "fullAuto"
         ? ["--apply", "--skip-commit", "--auto-exec"]
         : ["--apply", "--skip-commit", "--no-exec"];
-  // "--" ends the options, so a prompt that starts with "-" stays a prompt.
-  return ["tell", "--skip-menu", ...flags, "--", prompt];
+  return ["tell", "--skip-menu", ...flags, "--file", promptFile];
 }
 
 /** Longest a one-shot prompt may run before it is stopped. */

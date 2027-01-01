@@ -24,6 +24,10 @@ AI **providers** implement the `AIProvider` contract from `@vibecontrols/vibe-pl
 
 This package is a **provider** registered against the `@vibecontrols/vibe-plugin-ai` meta plugin. Install the meta plugin first; this provider plugs into it.
 
+### Prompt privacy
+
+Plandex reads piped standard input as extra context, not as the prompt. For each run the plugin writes the prompt, including the conversation context, to a new file that only the agent's user can read (mode 0600, in a temporary folder with mode 0700) and passes its path with `plandex tell --file`. The folder and the file are deleted when the run ends, also when it fails or is stopped. The prompt is never part of the command line, so other users of the machine cannot read it in the process list.
+
 ## Upstream
 
 - **Plandex** — <https://github.com/plandex-ai/plandex>

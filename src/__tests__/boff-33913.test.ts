@@ -82,26 +82,27 @@ async function sendWithFakeCli(script: string) {
 describe("plandex CLI arguments (BOFF-33913)", () => {
   it("runs tell without the menu, gated by the permission mode", () => {
     const base = { name: "t", agentType: "plandex" };
-    expect(CLI_ARGS_FN(base, "hi")).toEqual([
+    const file = "/tmp/p/prompt.txt";
+    expect(CLI_ARGS_FN(base, file)).toEqual([
       "tell",
       "--skip-menu",
       "--apply",
       "--skip-commit",
       "--no-exec",
-      "--",
-      "hi",
+      "--file",
+      file,
     ]);
-    expect(CLI_ARGS_FN({ ...base, permissionMode: "plan" }, "hi")).toEqual([
+    expect(CLI_ARGS_FN({ ...base, permissionMode: "plan" }, file)).toEqual([
       "tell",
       "--skip-menu",
       "--stop",
       "--no-build",
       "--no-exec",
-      "--",
-      "hi",
+      "--file",
+      file,
     ]);
     expect(
-      CLI_ARGS_FN({ ...base, permissionMode: "fullAuto" }, "hi"),
+      CLI_ARGS_FN({ ...base, permissionMode: "fullAuto" }, file),
     ).toContain("--auto-exec");
   });
 
